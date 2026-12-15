@@ -53,11 +53,13 @@ export default function App() {
 
   async function save(next: boolean) {
     setBusy(true);
-    // 总开关是系统属性：AOSP 看 play_sound，MIUI 看 boot_audio.enabled
+    // 总开关是系统属性：AOSP 看 play_sound，MIUI 看 boot_audio.enabled，ColorOS 看 poweronsound / nobootsound
     const apply = next
-      ? 'setprop persist.sys.bootanim.play_sound 0; setprop persist.sys.boot_audio.enabled 0'
-      : `mkdir -p /data/system/theme/boots; cp -f ${SRC} ${DST}; chmod 644 ${DST}; `
-        + 'setprop persist.sys.bootanim.play_sound 1; setprop persist.sys.boot_audio.enabled 1';
+      ? 'setprop persist.sys.bootanim.play_sound 0; setprop persist.sys.boot_audio.enabled 0; '
+        + 'setprop persist.sys.poweronsound 0; setprop persist.sys.nobootsound 1'
+      : `([ -d /my_product/media/bootanimation ] || (mkdir -p /data/system/theme/boots && cp -f ${SRC} ${DST} && chmod 644 ${DST})); `
+        + 'setprop persist.sys.bootanim.play_sound 1; setprop persist.sys.boot_audio.enabled 1; '
+        + 'setprop persist.sys.poweronsound 1; setprop persist.sys.nobootsound 0';
     const res = await sh(
       `mkdir -p /data/adb/genshin_bootanim && echo SILENT=${next ? 1 : 0} > ${CONF} && ${apply}`,
     );
