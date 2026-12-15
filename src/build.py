@@ -15,9 +15,11 @@ import hashlib
 import os
 import re
 import shutil
+import struct
 import sys
 import tomllib
 import zipfile
+import zlib
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -160,12 +162,18 @@ def group_frames(frames: list[Path]) -> list[tuple[list[Path], int]]:
 
 def write_bootanimation(
     width: int, height: int, parts: list[tuple[list[Path], int]], zip_path: Path, fps: int
-) -> None:
-    desc = [f"{width} {height} {fps}"]
-    desc += [f"c {count} 0 part{i}" for i, (_, count) in enumerate(parts)]
+) -> tuple[bytes, bytes, int, int, int]:
+    coloros_head = f"g {width} {height} 0 0 {fps}"
+    # 末尾补空格使其与 ColorOS 头等长，AOSP sscanf 会忽略行尾空白，方便安装时原地替换
+    aosp_head = f"{width} {height} {fps}".ljust(len(coloros_head))
+    body = [f"c {count} 0 part{i}" for i, (_, count) in enumerate(parts)]
+    aosp_desc = ("\n".join([aosp_head, *body]) + "\n").encode("ascii")
+    coloros_desc = ("\n".join([coloros_head, *body]) + "\n").encode("ascii")
+    if len(aosp_desc) != len(coloros_desc):
+        raise BuildError("desc.txt 长度不一致，无法原地补丁")
 
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED) as zf:
-        _write(zf, "desc.txt", ("\n".join(desc) + "\n").encode())
+        _write(zf, "desc.txt", aosp_desc)
         for i, (frames, _) in enumerate(parts):
             for j, frame in enumerate(frames):
                 _write(zf, f"part{i}/f{j:04d}.png", frame.read_bytes())
@@ -173,8 +181,48 @@ def write_bootanimation(
         if AUDIO_WAV.exists():
             _write(zf, "part0/audio.wav", AUDIO_WAV.read_bytes())
 
+    raw = zip_path.read_bytes()
+    desc_name = b"desc.txt"
+    if raw[0:4] != b"PK\x03\x04":
+        raise BuildError("内层 zip 本地文件头异常")
+    fname_len, extra_len = struct.unpack_from("<HH", raw, 26)
+    if fname_len != len(desc_name) or extra_len != 0 or raw[30 : 30 + fname_len] != desc_name:
+        raise BuildError("desc.txt 本地文件头偏移不符合预期")
+    desc_lh_crc_off = 14
+    desc_data_off = 30 + fname_len
+    if raw[desc_data_off : desc_data_off + len(aosp_desc)] != aosp_desc:
+        raise BuildError("desc.txt 数据偏移校验失败")
 
-def write_module(width: int, height: int, inner: Path, out_path: Path, fps: int) -> None:
+    aosp_crc = zlib.crc32(aosp_desc) & 0xFFFFFFFF
+    if struct.unpack_from("<I", raw, desc_lh_crc_off)[0] != aosp_crc:
+        raise BuildError("desc.txt 本地头 CRC32 校验失败")
+
+    eocd = raw.rfind(b"PK\x05\x06")
+    if eocd < 0:
+        raise BuildError("内层 zip 缺少 EOCD")
+    cd_off = struct.unpack_from("<I", raw, eocd + 16)[0]
+    if raw[cd_off : cd_off + 4] != b"PK\x01\x02" or raw[cd_off + 46 : cd_off + 46 + len(desc_name)] != desc_name:
+        raise BuildError("desc.txt 中央目录偏移校验失败")
+    desc_cd_crc_off = cd_off + 16
+    if struct.unpack_from("<I", raw, desc_cd_crc_off)[0] != aosp_crc:
+        raise BuildError("desc.txt 中央目录 CRC32 校验失败")
+
+    desc_coloros_crc = struct.pack("<I", zlib.crc32(coloros_desc) & 0xFFFFFFFF)
+    return coloros_desc, desc_coloros_crc, desc_data_off, desc_lh_crc_off, desc_cd_crc_off
+
+
+def write_module(
+    width: int,
+    height: int,
+    inner: Path,
+    out_path: Path,
+    fps: int,
+    desc_coloros: bytes,
+    desc_coloros_crc: bytes,
+    desc_data_off: int,
+    desc_lh_crc_off: int,
+    desc_cd_crc_off: int,
+) -> None:
     size = f"{width}x{height}"
     tags = f"[{fps}FPS]"
     module_prop = (
@@ -194,12 +242,26 @@ def write_module(width: int, height: int, inner: Path, out_path: Path, fps: int)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(out_path, "w", compression=method, compresslevel=9) as zf:
         _write(zf, "module.prop", module_prop.encode(), method)
-        _write(zf, "customize.sh", _script("customize.sh", SIZE=size), method, 0o755)
+        _write(
+            zf,
+            "customize.sh",
+            _script(
+                "customize.sh",
+                SIZE=size,
+                DESC_DATA_OFF=str(desc_data_off),
+                DESC_LH_CRC_OFF=str(desc_lh_crc_off),
+                DESC_CD_CRC_OFF=str(desc_cd_crc_off),
+            ),
+            method,
+            0o755,
+        )
         _write(zf, "post-fs-data.sh", _script("post-fs-data.sh", ID=MODULE_ID), method, 0o755)
         _write(zf, "uninstall.sh", _script("uninstall.sh", MD5=md5), method, 0o755)
         _write_webui(zf, method)
         _write(zf, "system/media/bootanimation.zip", inner.read_bytes(), method)
         _write(zf, "files/bootaudio.mp3", mp3, method)
+        _write(zf, "files/desc_coloros.txt", desc_coloros, method)
+        _write(zf, "files/desc_coloros.crc", desc_coloros_crc, method)
 
 
 # --------------------------------------------------------------------------- #
@@ -225,8 +287,21 @@ def build(width: int, height: int, out_path: Path, keep_frames: bool, fps: int) 
         raise BuildError("重复帧分组后的总帧数与母版不一致")
 
     inner = work / "bootanimation.zip"
-    write_bootanimation(width, height, parts, inner, fps)
-    write_module(width, height, inner, out_path, fps)
+    desc_coloros, desc_coloros_crc, desc_data_off, desc_lh_crc_off, desc_cd_crc_off = (
+        write_bootanimation(width, height, parts, inner, fps)
+    )
+    write_module(
+        width,
+        height,
+        inner,
+        out_path,
+        fps,
+        desc_coloros,
+        desc_coloros_crc,
+        desc_data_off,
+        desc_lh_crc_off,
+        desc_cd_crc_off,
+    )
 
     if not keep_frames:
         shutil.rmtree(work, ignore_errors=True)
